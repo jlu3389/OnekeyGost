@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GOST v2](https://img.shields.io/badge/GOST%20v2-2.12.0-green.svg)](https://github.com/ginuerzh/gost)
-[![GOST v3](https://img.shields.io/badge/GOST%20v3-3.2.6-blue.svg)](https://github.com/go-gost/gost)
+[![GOST v3](https://img.shields.io/badge/GOST%20v3-3.3.3-blue.svg)](https://github.com/go-gost/gost)
 
 一个功能完善的 GOST 代理/隧道一键部署管理脚本。**同时支持 GOST v2 和 v3**，启动时可自由切换。
 
@@ -155,6 +155,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/jlu3389/OnekeyGost/main/gost
 - TLS 隧道
 - WebSocket (WS) 隧道
 - WebSocket + TLS (WSS) 隧道
+- gRPC 隧道（v3，已启用 TLS）
+- QUIC 隧道（v3，基于 UDP）
 
 **使用场景**：需要加密传输的场景
 
@@ -300,12 +302,18 @@ sudo /usr/local/bin/gost -C /etc/gost/config.json -D
 
 ## 常见问题
 
-### Q: 安装失败怎么办？
+### Q: 安装或下载失败怎么办？
 
 A: 检查以下几点：
 1. 是否使用 root 权限运行
-2. 网络是否正常（可尝试国内镜像）
-3. 系统是否在支持列表中
+2. 网络是否能连通 `github.com` 及跳转域名 `release-assets.githubusercontent.com`（国内服务器建议开启加速镜像，或在运行前通过环境变量指定自定义代理：`GOST_MIRROR="https://你的镜像域名/" sudo -E ./gost.sh`）
+3. 系统是否在支持列表中，且已安装 `curl`（或 `wget`）、`tar`、`gzip`
+
+### Q: v3 反向代理隧道 (`rtcp`) 提示 `BIND is disabled` 怎么办？
+
+A: GOST v3 跳板机默认关闭 `BIND` 权限。需在跳板机上开启 `bind=true`：
+- 若使用本脚本在跳板机添加 v3 SOCKS5 代理，在提示“是否允许反向隧道绑定 (BIND)”时选择 `y`；
+- 或手动启动跳板机服务：`gost -L "socks5://:1080?bind=true"` / `gost -L "relay://:1080?bind=true"`。
 
 ### Q: 服务启动失败？
 
@@ -357,6 +365,14 @@ sudo ./gost.sh
 MIT License
 
 ## 更新日志
+
+### v2.0.1 (2026-12-18)
+
+- 修复 GOST v3 加密隧道中转机误用 `handler.type: relay`（及 QUIC 误用 `listener.type: udp`）导致普通流量报 `bad version` 无法连通的问题，改为同时监听 TCP/UDP 转发服务并挂载 `chain`，同时补齐 `tls.serverName` 与 gRPC TLS（`insecure: "false"`）配置
+- 修复 GOST v3 Shadowsocks 规则将加密算法误写进 `metadata.method` 导致进程启动报 `ss: auth is required` 崩溃的问题，改为标准的 `auth.username` + `auth.password`
+- 修复启动版本选择器将主版本号 `2/3` 误映射为菜单序号 `1/2` 的问题、修正 `detect_installed_major` 正则误判，并在重启服务前校验菜单模式与已安装主版本一致性
+- 修复 `rtcp` 反向隧道跳板机配置提示错误，为 v3 SOCKS5 代理新增可选 `BIND` 权限开关，并为全部 v3 YAML 字符串值补充双引号与转义
+- 合并 `main` 分支全部下载与脚本稳定性修复（兼容 CentOS 7 `wget 1.14`、替换失效的 `ghproxy.com` 为多镜像与自定义镜像回退、修复 `get_latest_version` 变量未定义及输出污染、ELF 二进制校验、UDP 转发、ACME 邮箱与空行删除修复，并新增 `.gitattributes` 锁定 LF 换行符）
 
 ### v2.0.0
 

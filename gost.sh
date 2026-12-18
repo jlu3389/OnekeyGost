@@ -3,20 +3,20 @@
 # GOST 一键部署管理脚本
 # OneKey GOST Deployment Script
 # 
-# 项目地址: https://github.com/ginuerzh/gost
-# 脚本版本: 1.0.0
+# 项目地址: https://github.com/go-gost/gost (v3) / https://github.com/ginuerzh/gost (v2)
+# 脚本版本: 2.0.1
 # 支持系统: CentOS 7+, Debian 9+, Ubuntu 18.04+
 #
 
 # ==================== 全局变量 ====================
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.0.1"
 
 # v2 默认版本与仓库
 GOST_V2_DEFAULT_VERSION="2.12.0"
 GOST_V2_REPO="ginuerzh/gost"
 
 # v3 默认版本与仓库
-GOST_V3_DEFAULT_VERSION="3.2.6"
+GOST_V3_DEFAULT_VERSION="3.3.3"
 GOST_V3_REPO="go-gost/gost"
 
 # 通用路径（v2/v3 同路径互斥）
@@ -26,6 +26,14 @@ GOST_RAW_CONFIG="${GOST_CONFIG_DIR}/rawconf"
 GOST_VERSION_MARK="${GOST_CONFIG_DIR}/.major_version"
 GOST_SERVICE_FILE="/etc/systemd/system/gost.service"
 GOST_CERT_DIR="${HOME}/gost_cert"
+
+# 内置 GitHub 加速镜像列表（按顺序尝试，失败自动回退直连）
+GOST_MIRRORS=(
+    "https://gh-proxy.org/"
+    "https://gh-proxy.com/"
+    "https://hk.gh-proxy.com/"
+    "https://edgeone.gh-proxy.com/"
+)
 
 # 动态字段（根据 GOST_MAJOR 在 load_version_context 里赋值）
 GOST_MAJOR=""          # 2 或 3
@@ -123,7 +131,17 @@ load_version_context() {
     return 0
 }
 
-# 检测已安装的 GOST 主版本号（2 或 3），写入到 GOST_VERSION_MARK
+# 提取已安装 GOST 的纯版本号（兼容 "gost 2.12.0 (...)"、"gost v2.11.5"、"gost version 3.x.x"）
+parse_gost_version_output() {
+    local line="$1"
+    local token
+    token=$(printf '%s\n' "$line" | awk '{ if ($2 == "version") print $3; else print $2 }')
+    token="${token#v}"
+    token="${token#V}"
+    printf '%s' "$token"
+}
+
+# 检测已安装的 GOST 主版本号（2 或 3）
 detect_installed_major() {
     if [[ ! -f "$GOST_INSTALL_PATH" ]]; then
         echo ""
@@ -133,20 +151,20 @@ detect_installed_major() {
     # 优先读取版本标记文件
     if [[ -f "$GOST_VERSION_MARK" ]]; then
         local m
-        m=$(cat "$GOST_VERSION_MARK" 2>/dev/null)
+        m=$(tr -d '[:space:]' < "$GOST_VERSION_MARK" 2>/dev/null)
         if [[ "$m" == "2" || "$m" == "3" ]]; then
             echo "$m"
             return
         fi
     fi
 
-    # 从二进制版本输出推断
-    local ver_output
+    # 仅从主版本 token 推断，避免误匹配括号内 Go 编译版本（如 go1.23.x 中的 "3."）
+    local ver_output parsed_ver
     ver_output=$($GOST_INSTALL_PATH -V 2>&1 | head -n 1)
-    # v2: "gost v2.12.0"  v3: "gost version 3.x.x" 或 "gost 3.x.x"
-    if echo "$ver_output" | grep -qE "v?3\."; then
+    parsed_ver=$(parse_gost_version_output "$ver_output")
+    if [[ "$parsed_ver" == 3.* ]]; then
         echo "3"
-    elif echo "$ver_output" | grep -qE "v?2\."; then
+    elif [[ "$parsed_ver" == 2.* ]]; then
         echo "2"
     else
         echo ""
@@ -172,7 +190,11 @@ check_root() {
 check_system() {
     if [[ -f /etc/redhat-release ]]; then
         OS="centos"
-        PM="yum"
+        if command -v dnf >/dev/null 2>&1; then
+            PM="dnf"
+        else
+            PM="yum"
+        fi
     elif grep -qi "debian" /etc/os-release 2>/dev/null; then
         OS="debian"
         PM="apt-get"
@@ -218,31 +240,88 @@ check_arch() {
 }
 
 install_dependencies() {
-    print_info "安装依赖..."
-    if [[ "$PM" == "apt-get" ]]; then
-        apt-get update -qq
-        apt-get install -y -qq wget curl gzip jq > /dev/null 2>&1
-    else
-        yum install -y -q wget curl gzip jq > /dev/null 2>&1
+    local missing_pkgs=()
+    local need_install=false
+
+    command -v curl >/dev/null 2>&1 || { missing_pkgs+=("curl"); need_install=true; }
+    command -v tar >/dev/null 2>&1 || { missing_pkgs+=("tar"); need_install=true; }
+    command -v gzip >/dev/null 2>&1 || { missing_pkgs+=("gzip"); need_install=true; }
+
+    if [[ "$need_install" == true ]]; then
+        print_info "安装缺失依赖: ${missing_pkgs[*]}..."
+        if [[ "$PM" == "apt-get" ]]; then
+            apt-get update -qq > /dev/null 2>&1 || true
+            apt-get install -y -qq "${missing_pkgs[@]}" ca-certificates > /dev/null 2>&1 || true
+        elif [[ "$PM" == "dnf" ]] || [[ "$PM" == "yum" ]]; then
+            "$PM" install -y -q "${missing_pkgs[@]}" ca-certificates > /dev/null 2>&1 || true
+        fi
     fi
-    print_success "依赖安装完成"
+
+    # 校验核心工具是否可用（至少需具备 curl 或 wget，以及 tar 和 gzip）
+    local still_missing=()
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        still_missing+=("curl/wget")
+    fi
+    command -v tar >/dev/null 2>&1 || still_missing+=("tar")
+    command -v gzip >/dev/null 2>&1 || still_missing+=("gzip")
+
+    if [[ ${#still_missing[@]} -gt 0 ]]; then
+        print_error "缺少必要依赖: ${still_missing[*]}，请手动安装后重试"
+        return 1
+    fi
+
+    print_success "依赖检查通过"
+    return 0
 }
 
 # ==================== 版本管理 ====================
 
+normalize_version() {
+    local ver="$1"
+    ver=$(printf '%s' "$ver" | tr -d '[:space:]')
+    ver="${ver#v}"
+    ver="${ver#V}"
+    printf '%s' "$ver"
+}
+
+is_valid_version() {
+    local ver="$1"
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)*([-.][0-9A-Za-z.]+)?$ ]]
+}
+
 get_latest_version() {
-    local latest
-    latest=$(curl -s "https://api.github.com/repos/${GOST_GITHUB_REPO}/releases/latest" | grep '"tag_name"' | sed -E 's/.*"v([^"]+)".*/\1/')
-    if [[ -z "$latest" ]]; then
-        latest="$GOST_VERSION"
-        print_warn "无法获取最新版本，使用默认版本: v${latest}"
+    local latest=""
+    local location=""
+
+    if command -v curl >/dev/null 2>&1; then
+        # 优先通过 releases/latest 的 302 重定向获取最新版本号，避免触发 GitHub API 速率限制
+        location=$(curl -fsSI --connect-timeout 10 --max-time 15 "https://github.com/${GOST_GITHUB_REPO}/releases/latest" 2>/dev/null \
+            | tr -d '\r' | awk 'tolower($1)=="location:"{print $2; exit}')
+        if [[ -n "$location" ]] && [[ "$location" == *"/releases/tag/"* ]]; then
+            latest=$(normalize_version "${location##*/releases/tag/}")
+        fi
+
+        # 回退到 GitHub API
+        if ! is_valid_version "$latest"; then
+            latest=$(curl -fsSL --connect-timeout 10 --max-time 15 "https://api.github.com/repos/${GOST_GITHUB_REPO}/releases/latest" 2>/dev/null \
+                | grep -m1 '"tag_name"' | sed -E 's/.*"v?([^"]+)".*/\1/')
+            latest=$(normalize_version "$latest")
+        fi
     fi
+
+    if ! is_valid_version "$latest"; then
+        latest="$GOST_DEFAULT_VERSION"
+        print_warn "无法获取最新版本，使用默认版本: v${latest}" >&2
+    fi
+
     echo "$latest"
 }
 
 get_installed_version() {
     if [[ -f "$GOST_INSTALL_PATH" ]]; then
-        $GOST_INSTALL_PATH -V 2>&1 | awk '{print $2}'
+        local ver_output
+        ver_output=$($GOST_INSTALL_PATH -V 2>&1 | head -n 1)
+        parse_gost_version_output "$ver_output"
     else
         echo ""
     fi
@@ -250,62 +329,214 @@ get_installed_version() {
 
 # ==================== 安装功能 ====================
 
-download_gost() {
+normalize_mirror_prefix() {
+    local prefix="$1"
+    prefix=$(printf '%s' "$prefix" | tr -d '[:space:]')
+    if [[ -n "$prefix" ]] && [[ "$prefix" != */ ]]; then
+        prefix="${prefix}/"
+    fi
+    printf '%s' "$prefix"
+}
+
+download_file() {
+    local url="$1"
+    local output="$2"
+
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 \
+            --progress-bar -o "$output" "$url"
+        return $?
+    elif command -v wget >/dev/null 2>&1; then
+        # 避免使用 --show-progress，兼容 CentOS 7 (wget 1.14) 及 BusyBox wget
+        wget -T 15 -t 3 -O "$output" "$url"
+        return $?
+    else
+        print_error "未找到 curl 或 wget，无法执行下载"
+        return 1
+    fi
+}
+
+verify_gost_binary() {
+    local bin_path="$1"
+    if [[ ! -s "$bin_path" ]]; then
+        return 1
+    fi
+
+    # 校验 ELF 魔数，防止失效镜像返回 HTTP 200 HTML 页面导致误判成功
+    if command -v od >/dev/null 2>&1; then
+        local magic
+        magic=$(od -An -tx1 -N4 "$bin_path" 2>/dev/null | tr -d ' \r\n')
+        if [[ "$magic" != "7f454c46" ]]; then
+            return 1
+        fi
+    fi
+
+    chmod +x "$bin_path" 2>/dev/null || return 1
+    return 0
+}
+
+try_download_gost_asset() {
     local version="$1"
-    local use_mirror="$2"
-    local download_url
-    local filename
+    local mirror_prefix="$2"
+    local work_dir="$3"
+    local dest_bin="$4"
 
-    # v3 与 v2 的 release 包命名约定不同
-    # v2: gost_2.12.0_linux_amd64.tar.gz  内含 gost 可执行文件
-    # v3: gost_3.2.6_linux_amd64v3.tar.gz 或 gost_3.2.6_linux_amd64.tar.gz (amd64 有 v2/v3 两种)
+    local legacy_arch="$ARCH"
+    if [[ "$ARCH" == "arm64" ]]; then
+        # GOST v2.11.x 及更早版本中 ARM64 资产命名为 armv8
+        legacy_arch="armv8"
+    fi
+
+    local tar_filename="gost_${version}_linux_${ARCH}.tar.gz"
+    local gz_filename="gost-linux-${legacy_arch}-${version}.gz"
+    local formats=()
+
     if [[ "$GOST_MAJOR" == "3" ]]; then
-        filename="gost_${version}_linux_${ARCH}.tar.gz"
+        formats=("tar")
+    elif [[ "$version" =~ ^2\.([0-9]|1[01])(\.|$) ]]; then
+        formats=("gz" "tar")
     else
-        filename="gost_${version}_linux_${ARCH}.tar.gz"
+        formats=("tar" "gz")
     fi
 
-    local base_url="${GOST_DOWNLOAD_URL}/v${version}/${filename}"
+    local fmt
+    for fmt in "${formats[@]}"; do
+        rm -rf "${work_dir:?}/"* 2>/dev/null || true
+
+        if [[ "$fmt" == "tar" ]]; then
+            local raw_url="${GOST_DOWNLOAD_URL}/v${version}/${tar_filename}"
+            local download_url="${mirror_prefix}${raw_url}"
+            local archive_path="${work_dir}/${tar_filename}"
+
+            print_info "下载地址: ${download_url}"
+            local rc=0
+            download_file "$download_url" "$archive_path" || rc=$?
+            if [[ $rc -eq 0 ]]; then
+                if tar -xzf "$archive_path" -C "$work_dir" 2>/dev/null; then
+                    local extracted_bin=""
+                    if [[ -f "${work_dir}/gost" ]]; then
+                        extracted_bin="${work_dir}/gost"
+                    else
+                        extracted_bin=$(find "$work_dir" -maxdepth 2 -type f -name "gost" 2>/dev/null | head -n 1)
+                    fi
+
+                    if [[ -n "$extracted_bin" ]] && verify_gost_binary "$extracted_bin"; then
+                        cp -f "$extracted_bin" "$dest_bin" && chmod +x "$dest_bin"
+                        return 0
+                    else
+                        print_warn "下载文件校验失败，可能镜像返回了无效内容"
+                        return 1
+                    fi
+                else
+                    print_warn "压缩包解压失败，将尝试其他源"
+                    return 1
+                fi
+            elif [[ $rc -ne 22 ]] && command -v curl >/dev/null 2>&1; then
+                print_warn "当前下载源连接异常 (curl 退出码: ${rc})，切换下一候选源"
+                return 1
+            fi
+        else
+            local raw_url="${GOST_DOWNLOAD_URL}/v${version}/${gz_filename}"
+            local download_url="${mirror_prefix}${raw_url}"
+            local archive_path="${work_dir}/${gz_filename}"
+            local extracted_bin="${work_dir}/gost-linux-${legacy_arch}-${version}"
+
+            print_info "下载地址: ${download_url}"
+            local rc=0
+            download_file "$download_url" "$archive_path" || rc=$?
+            if [[ $rc -eq 0 ]]; then
+                if gunzip -f "$archive_path" 2>/dev/null && verify_gost_binary "$extracted_bin"; then
+                    cp -f "$extracted_bin" "$dest_bin" && chmod +x "$dest_bin"
+                    return 0
+                else
+                    print_warn "旧格式压缩包解压或校验失败，将尝试其他源"
+                    return 1
+                fi
+            elif [[ $rc -ne 22 ]] && command -v curl >/dev/null 2>&1; then
+                print_warn "当前下载源连接异常 (curl 退出码: ${rc})，切换下一候选源"
+                return 1
+            fi
+        fi
+    done
+
+    return 1
+}
+
+download_gost() {
+    local version
+    version=$(normalize_version "$1")
+    local use_mirror="$2"
+    local custom_mirror="$3"
+    local dest_bin="${4:-/tmp/gost}"
+
+    if ! is_valid_version "$version"; then
+        print_error "无效的版本号: $1"
+        return 1
+    fi
+
+    local work_dir
+    work_dir=$(mktemp -d /tmp/gost_download.XXXXXX) || {
+        print_error "无法创建临时下载目录"
+        return 1
+    }
+
+    local prefixes=()
+    local normalized_custom=""
+
+    if [[ -n "$custom_mirror" ]]; then
+        normalized_custom=$(normalize_mirror_prefix "$custom_mirror")
+        [[ -n "$normalized_custom" ]] && prefixes+=("$normalized_custom")
+    elif [[ -n "${GOST_MIRROR:-}" ]]; then
+        normalized_custom=$(normalize_mirror_prefix "$GOST_MIRROR")
+        [[ -n "$normalized_custom" ]] && prefixes+=("$normalized_custom")
+    fi
+
     if [[ "$use_mirror" == "y" ]]; then
-        download_url="https://ghproxy.com/${base_url}"
-    else
-        download_url="$base_url"
+        local m
+        for m in "${GOST_MIRRORS[@]}"; do
+            if [[ "$m" != "$normalized_custom" ]]; then
+                prefixes+=("$m")
+            fi
+        done
     fi
-    
-    print_info "下载地址: ${download_url}"
-    print_info "正在下载 GOST v${version}..."
-    
-    cd /tmp || return 1
-    rm -f gost_*.tar.gz gost gost-linux-* 2>/dev/null
-    
-    if wget -q --show-progress -O "$filename" "$download_url" 2>/dev/null; then
-        tar -xzf "$filename" 2>/dev/null
-        if [[ -f "gost" ]]; then
-            chmod +x gost
-            print_success "下载完成"
+    # 始终保留 GitHub 直连作为兜底源
+    prefixes+=("")
+
+    print_info "正在下载 GOST v${version} (${ARCH})..."
+
+    local prefix
+    for prefix in "${prefixes[@]}"; do
+        if [[ -n "$prefix" ]]; then
+            print_info "尝试镜像源: ${prefix}"
+        else
+            print_info "尝试 GitHub 直连下载..."
+        fi
+
+        if try_download_gost_asset "$version" "$prefix" "$work_dir" "$dest_bin"; then
+            rm -rf "$work_dir"
+            print_success "下载并校验完成"
             return 0
+        fi
+    done
+
+    # 若用户初始选择直连且失败，提供一次切换镜像重试机会
+    if [[ "$use_mirror" != "y" ]] && [[ -t 0 ]]; then
+        echo ""
+        print_warn "直连 GitHub 下载失败（国内网络访问 release-assets.githubusercontent.com 可能受限）"
+        if confirm "是否尝试使用内置加速镜像重试?" "y"; then
+            for prefix in "${GOST_MIRRORS[@]}"; do
+                print_info "尝试镜像源: ${prefix}"
+                if try_download_gost_asset "$version" "$prefix" "$work_dir" "$dest_bin"; then
+                    rm -rf "$work_dir"
+                    print_success "下载并校验完成"
+                    return 0
+                fi
+            done
         fi
     fi
 
-    # v2 兼容老格式 (gost-linux-amd64-x.x.x.gz)
-    if [[ "$GOST_MAJOR" == "2" ]]; then
-        print_warn "尝试旧版本格式..."
-        local old_filename="gost-linux-${ARCH}-${version}.gz"
-        local old_url="${GOST_DOWNLOAD_URL}/v${version}/${old_filename}"
-        if [[ "$use_mirror" == "y" ]]; then
-            old_url="https://ghproxy.com/${old_url}"
-        fi
-
-        if wget -q --show-progress -O "$old_filename" "$old_url" 2>/dev/null; then
-            gunzip -f "$old_filename"
-            mv "gost-linux-${ARCH}-${version}" gost
-            chmod +x gost
-            print_success "下载完成"
-            return 0
-        fi
-    fi
-    
-    print_error "下载失败"
+    rm -rf "$work_dir"
+    print_error "下载失败，请检查网络连通性（github.com 与 release-assets.githubusercontent.com），或通过环境变量 GOST_MIRROR 指定可用代理前缀后重试"
     return 1
 }
 
@@ -333,7 +564,10 @@ install_gost() {
     
     check_system
     check_arch
-    install_dependencies
+    if ! install_dependencies; then
+        print_error "依赖准备失败，终止安装"
+        return 1
+    fi
     
     # 获取版本
     echo ""
@@ -356,6 +590,11 @@ install_gost() {
         2) install_ver="$GOST_DEFAULT_VERSION" ;;
         3)
             read -r -p "请输入版本号 (如 ${GOST_DEFAULT_VERSION}): " install_ver
+            install_ver=$(normalize_version "$install_ver")
+            if ! is_valid_version "$install_ver"; then
+                print_error "无效的版本号，请输入类似 ${GOST_DEFAULT_VERSION} 的版本号"
+                return 1
+            fi
             ;;
         *) install_ver="$latest_ver" ;;
     esac
@@ -363,13 +602,17 @@ install_gost() {
     # 下载源选择
     echo ""
     local use_mirror="n"
+    local custom_mirror=""
     if confirm "是否使用国内镜像加速下载? (国内服务器推荐)"; then
         use_mirror="y"
+        read -r -p "可选自定义镜像前缀 (直接回车使用内置镜像列表): " custom_mirror
     fi
     
     # 下载
     echo ""
-    if ! download_gost "$install_ver" "$use_mirror"; then
+    local staged_bin="/tmp/gost_new_$$"
+    if ! download_gost "$install_ver" "$use_mirror" "$custom_mirror" "$staged_bin"; then
+        rm -f "$staged_bin"
         print_error "安装失败"
         return 1
     fi
@@ -379,8 +622,11 @@ install_gost() {
 
     # 安装
     print_info "安装 GOST..."
-    mv /tmp/gost "$GOST_INSTALL_PATH"
-    chmod +x "$GOST_INSTALL_PATH"
+    if ! mv -f "$staged_bin" "$GOST_INSTALL_PATH" || ! chmod +x "$GOST_INSTALL_PATH"; then
+        rm -f "$staged_bin"
+        print_error "写入 ${GOST_INSTALL_PATH} 失败"
+        return 1
+    fi
     
     # 创建配置目录
     mkdir -p "$GOST_CONFIG_DIR"
@@ -388,32 +634,11 @@ install_gost() {
     # 记录主版本号
     mark_major_version "$GOST_MAJOR"
     
-    # 创建默认配置文件
-    if [[ ! -f "$GOST_CONFIG_FILE" ]]; then
-        if [[ "$GOST_MAJOR" == "3" ]]; then
-            cat > "$GOST_CONFIG_FILE" << 'EOF'
-# GOST v3 configuration (YAML)
-services: []
-chains: []
-log:
-  level: info
-  format: text
-EOF
-        else
-            cat > "$GOST_CONFIG_FILE" << 'EOF'
-{
-    "Debug": false,
-    "Retries": 3,
-    "ServeNodes": [],
-    "ChainNodes": [],
-    "Routes": []
-}
-EOF
-        fi
-    fi
-    
-    # 创建原始配置文件
+    # 创建原始配置文件并同步生成对应版本配置
     touch "$GOST_RAW_CONFIG"
+    if [[ ! -f "$GOST_CONFIG_FILE" || -s "$GOST_RAW_CONFIG" ]]; then
+        generate_config
+    fi
     
     # 创建 systemd 服务
     create_service
@@ -546,6 +771,14 @@ stop_gost() {
 restart_gost() {
     if [[ ! -f "$GOST_INSTALL_PATH" ]]; then
         print_error "GOST 未安装，请先安装"
+        return 1
+    fi
+
+    local installed_major
+    installed_major=$(detect_installed_major)
+    if [[ -n "$installed_major" && "$installed_major" != "$GOST_MAJOR" ]]; then
+        print_error "当前菜单模式为 v${GOST_MAJOR}，但已安装的是 GOST v${installed_major}"
+        print_info "请先通过菜单 [14] 切回 v${installed_major}，或通过菜单 [1] 重新安装 GOST v${GOST_MAJOR}"
         return 1
     fi
     
@@ -802,7 +1035,7 @@ add_encrypt_config() {
     
     local secure=""
     if [[ "$encrypt_name" == "tls" || "$encrypt_name" == "wss" || "$encrypt_name" == "grpc" || "$encrypt_name" == "quic" ]]; then
-        if confirm "落地机是否使用自定义证书? (启用证书校验)"; then
+        if confirm "落地机是否使用自定义证书? (启用证书校验，落地机地址需填写与证书匹配的域名)"; then
             secure="?secure=true"
         fi
     fi
@@ -914,11 +1147,22 @@ add_proxy_config() {
         read -r -p "请输入用户名: " username
         read -r -s -p "请输入密码: " password
         echo ""
+        if [[ "$username" == *"#"* ]] || [[ "$password" == *"#"* ]]; then
+            print_error "用户名和密码不支持包含 '#' 字符"
+            return
+        fi
         auth="${username}:${password}@"
+    fi
+
+    local extra=""
+    if [[ "$GOST_MAJOR" == "3" && "$proxy_name" == "socks5" ]]; then
+        if confirm "是否允许反向隧道绑定 (BIND，用作 rtcp 跳板机时选 y)?"; then
+            extra="bind=true"
+        fi
     fi
     
     # 保存配置
-    echo "proxy_${proxy_name}/${local_port}#${auth}#" >> "$GOST_RAW_CONFIG"
+    echo "proxy_${proxy_name}/${local_port}#${auth}#${extra}" >> "$GOST_RAW_CONFIG"
     
     generate_config
     restart_gost
@@ -950,6 +1194,10 @@ add_ss_config() {
     
     if [[ -z "$password" ]]; then
         print_error "密码不能为空"
+        return
+    fi
+    if [[ "$password" == *"#"* ]]; then
+        print_error "密码不支持包含 '#' 字符"
         return
     fi
     
@@ -1144,7 +1392,9 @@ add_rtcp_config() {
     echo -e "  跳板机 :${local_port}  →  本机 ${target}"
     echo -e "  通过 ${jump_proto}://${jump_addr} 建立隧道"
     echo ""
-    print_warn "注意: 跳板机需要额外运行 GOST 服务端 (handler: tcp/relay，listener: ${jump_proto})"
+    print_warn "注意: 跳板机必须运行 GOST 服务端并显式开启 BIND 权限，否则连接会被拒绝"
+    print_info "      快速命令示例: gost -L \"${jump_proto}://:端口?bind=true\""
+    print_info "      或在跳板机 gost.yml 中为 handler(type: ${jump_proto}) 配置 metadata: { bind: true }，listener.type 为 tcp"
 }
 
 show_config() {
@@ -1245,7 +1495,10 @@ delete_config() {
         return
     fi
     
-    sed -i "${del_num}d" "$GOST_RAW_CONFIG"
+    # 按非空行序号删除，与 show_config 展示的编号保持一致
+    local tmp_raw="/tmp/gost_rawconf_$$"
+    awk -v target="$del_num" 'NF > 0 { count++; if (count == target) next; print }' "$GOST_RAW_CONFIG" > "$tmp_raw" \
+        && mv -f "$tmp_raw" "$GOST_RAW_CONFIG"
     
     generate_config
     restart_gost
@@ -1254,6 +1507,17 @@ delete_config() {
 }
 
 # ==================== 配置生成 ====================
+
+json_escape() {
+    local str="$1"
+    str="${str//\\/\\\\}"
+    str="${str//\"/\\\"}"
+    printf '%s' "$str"
+}
+
+yaml_escape() {
+    json_escape "$1"
+}
 
 generate_config() {
     if [[ "$GOST_MAJOR" == "3" ]]; then
@@ -1301,10 +1565,13 @@ EOF
         case $config_type in
             forward)
                 # TCP/UDP 端口转发
+                local escaped_target
+                escaped_target=$(json_escape "${param1}:${param2}")
                 if [[ $serve_count -gt 0 ]]; then
                     echo "," >> "$tmp_serve"
                 fi
-                echo -n "        \"tcp://:${local_port}/${param1}:${param2}\"" >> "$tmp_serve"
+                echo "        \"tcp://:${local_port}/${escaped_target}\"," >> "$tmp_serve"
+                echo -n "        \"udp://:${local_port}/${escaped_target}\"" >> "$tmp_serve"
                 ((serve_count++))
                 ;;
             
@@ -1316,6 +1583,8 @@ EOF
                     secure_param="?secure=true"
                     param2="${param2%%\?*}"
                 fi
+                local escaped_chain
+                escaped_chain=$(json_escape "relay+${transport}://${param1}:${param2}${secure_param}")
                 
                 if [[ $route_count -gt 0 ]]; then
                     echo "," >> "$tmp_routes"
@@ -1328,7 +1597,7 @@ EOF
                 "udp://:${local_port}"
             ],
             "ChainNodes": [
-                "relay+${transport}://${param1}:${param2}${secure_param}"
+                "${escaped_chain}"
             ]
         }
 EOF
@@ -1339,23 +1608,27 @@ EOF
                 # 解密隧道
                 local transport="${config_type#decrypt_}"
                 local cert_param=""
-                if [[ -d "$GOST_CERT_DIR" ]] && [[ -f "${GOST_CERT_DIR}/cert.pem" ]]; then
+                if [[ "$transport" != "ws" ]] && [[ -f "${GOST_CERT_DIR}/cert.pem" ]] && [[ -f "${GOST_CERT_DIR}/key.pem" ]]; then
                     cert_param="?cert=${GOST_CERT_DIR}/cert.pem&key=${GOST_CERT_DIR}/key.pem"
                 fi
+                local escaped_node
+                escaped_node=$(json_escape "relay+${transport}://:${local_port}/${param1}:${param2}${cert_param}")
                 
                 if [[ $serve_count -gt 0 ]]; then
                     echo "," >> "$tmp_serve"
                 fi
-                echo -n "        \"relay+${transport}://:${local_port}/${param1}:${param2}${cert_param}\"" >> "$tmp_serve"
+                echo -n "        \"${escaped_node}\"" >> "$tmp_serve"
                 ((serve_count++))
                 ;;
             
             proxy_http)
+                local escaped_auth
+                escaped_auth=$(json_escape "$param1")
                 if [[ $serve_count -gt 0 ]]; then
                     echo "," >> "$tmp_serve"
                 fi
                 if [[ -n "$param1" ]]; then
-                    echo -n "        \"http://${param1}:${local_port}\"" >> "$tmp_serve"
+                    echo -n "        \"http://${escaped_auth}:${local_port}\"" >> "$tmp_serve"
                 else
                     echo -n "        \"http://:${local_port}\"" >> "$tmp_serve"
                 fi
@@ -1363,11 +1636,13 @@ EOF
                 ;;
             
             proxy_socks5)
+                local escaped_auth
+                escaped_auth=$(json_escape "$param1")
                 if [[ $serve_count -gt 0 ]]; then
                     echo "," >> "$tmp_serve"
                 fi
                 if [[ -n "$param1" ]]; then
-                    echo -n "        \"socks5://${param1}:${local_port}\"" >> "$tmp_serve"
+                    echo -n "        \"socks5://${escaped_auth}:${local_port}\"" >> "$tmp_serve"
                 else
                     echo -n "        \"socks5://:${local_port}\"" >> "$tmp_serve"
                 fi
@@ -1375,11 +1650,13 @@ EOF
                 ;;
             
             proxy_auto)
+                local escaped_auth
+                escaped_auth=$(json_escape "$param1")
                 if [[ $serve_count -gt 0 ]]; then
                     echo "," >> "$tmp_serve"
                 fi
                 if [[ -n "$param1" ]]; then
-                    echo -n "        \"${param1}:${local_port}\"" >> "$tmp_serve"
+                    echo -n "        \"${escaped_auth}:${local_port}\"" >> "$tmp_serve"
                 else
                     echo -n "        \":${local_port}\"" >> "$tmp_serve"
                 fi
@@ -1387,10 +1664,12 @@ EOF
                 ;;
             
             ss)
+                local escaped_ss
+                escaped_ss=$(json_escape "ss://${param1}:${param2}@:${local_port}")
                 if [[ $serve_count -gt 0 ]]; then
                     echo "," >> "$tmp_serve"
                 fi
-                echo -n "        \"ss://${param1}:${param2}@:${local_port}\"" >> "$tmp_serve"
+                echo -n "        \"${escaped_ss}\"" >> "$tmp_serve"
                 ((serve_count++))
                 ;;
             
@@ -1486,6 +1765,8 @@ generate_config_v3() {
             case "$config_type" in
                 forward)
                     # TCP + UDP 端口转发
+                    local escaped_target
+                    escaped_target=$(yaml_escape "${param1}:${param2}")
                     cat >> "$tmp_services" << EOF
 - name: ${svc_name}-tcp
   addr: ":${local_port}"
@@ -1496,7 +1777,7 @@ generate_config_v3() {
   forwarder:
     nodes:
     - name: target-0
-      addr: ${param1}:${param2}
+      addr: "${escaped_target}"
 - name: ${svc_name}-udp
   addr: ":${local_port}"
   handler:
@@ -1506,32 +1787,38 @@ generate_config_v3() {
   forwarder:
     nodes:
     - name: target-0
-      addr: ${param1}:${param2}
+      addr: "${escaped_target}"
 EOF
                     ;;
 
                 encrypt_tls|encrypt_ws|encrypt_wss|encrypt_grpc|encrypt_quic)
-                    # 中转机：relay handler + 对应 dialer 的转发链
+                    # 中转机：入口监听 TCP + UDP 原始流量，通过转发链经 relay+${transport} 发往落地机
                     local transport="${config_type#encrypt_}"
                     local dialer_type="$transport"
-                    local secure_line=""
+                    local enable_secure=0
                     if [[ "$param2" == *"secure=true"* ]]; then
-                        secure_line="          secure: true"
+                        enable_secure=1
                         param2="${param2%%\?*}"
                     fi
-
-                    # 监听器类型: quic 用 udp，其它 tcp
-                    local listener_type="tcp"
-                    [[ "$transport" == "quic" ]] && listener_type="udp"
+                    local escaped_host escaped_addr
+                    escaped_host=$(yaml_escape "${param1}")
+                    escaped_addr=$(yaml_escape "${param1}:${param2}")
 
                     cat >> "$tmp_services" << EOF
-- name: ${svc_name}
+- name: ${svc_name}-tcp
   addr: ":${local_port}"
   handler:
-    type: relay
+    type: tcp
     chain: ${chain_name}
   listener:
-    type: ${listener_type}
+    type: tcp
+- name: ${svc_name}-udp
+  addr: ":${local_port}"
+  handler:
+    type: udp
+    chain: ${chain_name}
+  listener:
+    type: udp
 EOF
 
                     {
@@ -1540,14 +1827,20 @@ EOF
                         echo "  - name: hop-0"
                         echo "    nodes:"
                         echo "    - name: node-0"
-                        echo "      addr: ${param1}:${param2}"
+                        echo "      addr: \"${escaped_addr}\""
                         echo "      connector:"
                         echo "        type: relay"
                         echo "      dialer:"
                         echo "        type: ${dialer_type}"
-                        if [[ -n "$secure_line" ]]; then
+                        if [[ "$dialer_type" == "grpc" ]]; then
+                            # GOST v3 gRPC 默认为明文(insecure: true)，显式关闭以启用 TLS 加密
+                            echo "        metadata:"
+                            echo "          insecure: \"false\""
+                        fi
+                        if [[ "$enable_secure" == "1" ]]; then
                             echo "        tls:"
-                            echo "$secure_line"
+                            echo "          secure: true"
+                            echo "          serverName: \"${escaped_host}\""
                         fi
                     } >> "$tmp_chains"
                     ;;
@@ -1556,16 +1849,10 @@ EOF
                     # 落地机：relay handler + 对应 listener + forwarder
                     local transport="${config_type#decrypt_}"
                     local listener_type="$transport"
-                    local tls_block=""
-
-                    if [[ "$has_cert" == "1" && ( "$transport" == "tls" || "$transport" == "wss" || "$transport" == "grpc" || "$transport" == "quic" ) ]]; then
-                        tls_block=$(cat << EOF
-    tls:
-      certFile: ${cert_file}
-      keyFile: ${key_file}
-EOF
-)
-                    fi
+                    local escaped_target escaped_cert escaped_key
+                    escaped_target=$(yaml_escape "${param1}:${param2}")
+                    escaped_cert=$(yaml_escape "${cert_file}")
+                    escaped_key=$(yaml_escape "${key_file}")
 
                     cat >> "$tmp_services" << EOF
 - name: ${svc_name}
@@ -1575,14 +1862,24 @@ EOF
   listener:
     type: ${listener_type}
 EOF
-                    if [[ -n "$tls_block" ]]; then
-                        echo "$tls_block" >> "$tmp_services"
+                    if [[ "$transport" == "grpc" ]]; then
+                        cat >> "$tmp_services" << 'EOF'
+    metadata:
+      insecure: "false"
+EOF
+                    fi
+                    if [[ "$has_cert" == "1" && ( "$transport" == "tls" || "$transport" == "wss" || "$transport" == "grpc" || "$transport" == "quic" ) ]]; then
+                        cat >> "$tmp_services" << EOF
+    tls:
+      certFile: "${escaped_cert}"
+      keyFile: "${escaped_key}"
+EOF
                     fi
                     cat >> "$tmp_services" << EOF
   forwarder:
     nodes:
     - name: target-0
-      addr: ${param1}:${param2}
+      addr: "${escaped_target}"
 EOF
                     ;;
 
@@ -1594,27 +1891,30 @@ EOF
                         proxy_auto) handler_type="auto" ;;
                     esac
 
-                    local auth_block=""
-                    if [[ -n "$param1" && "$param1" == *:* ]]; then
-                        local u="${param1%%:*}"
-                        local p="${param1#*:}"
-                        p="${p%@}"
-                        auth_block=$(cat << EOF
-    auth:
-      username: ${u}
-      password: ${p}
-EOF
-)
-                    fi
-
                     cat >> "$tmp_services" << EOF
 - name: ${svc_name}
   addr: ":${local_port}"
   handler:
     type: ${handler_type}
 EOF
-                    if [[ -n "$auth_block" ]]; then
-                        echo "$auth_block" >> "$tmp_services"
+                    if [[ -n "$param1" && "$param1" == *:* ]]; then
+                        local u="${param1%%:*}"
+                        local p="${param1#*:}"
+                        p="${p%@}"
+                        local escaped_u escaped_p
+                        escaped_u=$(yaml_escape "$u")
+                        escaped_p=$(yaml_escape "$p")
+                        cat >> "$tmp_services" << EOF
+    auth:
+      username: "${escaped_u}"
+      password: "${escaped_p}"
+EOF
+                    fi
+                    if [[ "$config_type" == "proxy_socks5" && "$param2" == *"bind=true"* ]]; then
+                        cat >> "$tmp_services" << 'EOF'
+    metadata:
+      bind: true
+EOF
                     fi
                     cat >> "$tmp_services" << EOF
   listener:
@@ -1623,16 +1923,18 @@ EOF
                     ;;
 
                 ss)
-                    # Shadowsocks: handler=ss, metadata.method=加密算法, auth.password=密码
+                    # GOST v3 Shadowsocks: 加密算法写在 auth.username，密码写在 auth.password
+                    local escaped_cipher escaped_pwd
+                    escaped_cipher=$(yaml_escape "${param1}")
+                    escaped_pwd=$(yaml_escape "${param2}")
                     cat >> "$tmp_services" << EOF
 - name: ${svc_name}
   addr: ":${local_port}"
   handler:
     type: ss
     auth:
-      password: ${param2}
-    metadata:
-      method: ${param1}
+      username: "${escaped_cipher}"
+      password: "${escaped_pwd}"
   listener:
     type: tcp
 - name: ${svc_name}-udp
@@ -1640,9 +1942,8 @@ EOF
   handler:
     type: ssu
     auth:
-      password: ${param2}
-    metadata:
-      method: ${param1}
+      username: "${escaped_cipher}"
+      password: "${escaped_pwd}"
   listener:
     type: udp
 EOF
@@ -1656,8 +1957,10 @@ EOF
                     local n=0
                     IFS=',' read -ra arr <<< "$servers"
                     for s in "${arr[@]}"; do
+                        local escaped_s
+                        escaped_s=$(yaml_escape "$s")
                         node_yaml+="    - name: target-${n}
-      addr: ${s}
+      addr: \"${escaped_s}\"
 "
                         n=$((n + 1))
                     done
@@ -1710,6 +2013,9 @@ EOF
                     # param1=目标本地服务(如 127.0.0.1:22)  param2=跳板节点(如 socks5://1.2.3.4:1080)
                     local jump_addr="${param2#*://}"
                     local jump_proto="${param2%%://*}"
+                    local escaped_target escaped_jump
+                    escaped_target=$(yaml_escape "${param1}")
+                    escaped_jump=$(yaml_escape "${jump_addr}")
                     cat >> "$tmp_services" << EOF
 - name: ${svc_name}
   addr: ":${local_port}"
@@ -1721,7 +2027,7 @@ EOF
   forwarder:
     nodes:
     - name: target-0
-      addr: ${param1}
+      addr: "${escaped_target}"
 EOF
                     {
                         echo "- name: ${chain_name}"
@@ -1729,7 +2035,7 @@ EOF
                         echo "  - name: hop-0"
                         echo "    nodes:"
                         echo "    - name: node-0"
-                        echo "      addr: ${jump_addr}"
+                        echo "      addr: \"${escaped_jump}\""
                         echo "      connector:"
                         echo "        type: ${jump_proto}"
                         echo "      dialer:"
@@ -1806,26 +2112,33 @@ acme_cert() {
     print_info "ACME 证书申请"
     echo ""
     
-    # 安装依赖
-    if [[ "$PM" == "apt-get" ]]; then
-        apt-get install -y -qq socat curl > /dev/null 2>&1
-    else
-        yum install -y -q socat curl > /dev/null 2>&1
-    fi
-    
-    # 安装 acme.sh
-    if [[ ! -f "${HOME}/.acme.sh/acme.sh" ]]; then
-        print_info "安装 acme.sh..."
-        curl -s https://get.acme.sh | sh -s email=admin@example.com > /dev/null 2>&1
-    fi
-    
     read -r -p "请输入域名: " domain
     if [[ -z "$domain" ]]; then
         print_error "域名不能为空"
         return
     fi
     
-    read -r -p "请输入邮箱 (用于证书通知): " email
+    read -r -p "请输入邮箱 (用于证书注册和通知): " email
+    if [[ -z "$email" ]]; then
+        print_error "邮箱不能为空"
+        return
+    fi
+    
+    # 安装依赖
+    if [[ "$PM" == "apt-get" ]]; then
+        apt-get install -y -qq socat curl > /dev/null 2>&1 || true
+    elif [[ "$PM" == "dnf" ]] || [[ "$PM" == "yum" ]]; then
+        "$PM" install -y -q socat curl > /dev/null 2>&1 || true
+    fi
+    
+    # 安装 acme.sh
+    if [[ ! -f "${HOME}/.acme.sh/acme.sh" ]]; then
+        print_info "安装 acme.sh..."
+        if ! curl -fsSL --connect-timeout 15 https://get.acme.sh | sh -s email="$email"; then
+            print_error "acme.sh 安装失败"
+            return
+        fi
+    fi
     
     echo ""
     echo -e "请选择验证方式:"
@@ -1842,13 +2155,13 @@ acme_cert() {
             print_warn "请确保 80 端口未被占用"
             
             if "${HOME}/.acme.sh/acme.sh" --issue -d "$domain" --standalone \
-                --keylength ec-256 --force 2>/dev/null; then
+                --keylength ec-256 --force; then
                 
                 "${HOME}/.acme.sh/acme.sh" --installcert -d "$domain" \
                     --cert-file "${GOST_CERT_DIR}/cert.pem" \
                     --key-file "${GOST_CERT_DIR}/key.pem" \
                     --fullchain-file "${GOST_CERT_DIR}/fullchain.pem" \
-                    --ecc --force 2>/dev/null
+                    --ecc --force
                 
                 print_success "证书申请成功!"
                 echo -e "  证书目录: ${GOST_CERT_DIR}"
@@ -1867,13 +2180,13 @@ acme_cert() {
             print_info "使用 Cloudflare DNS 验证申请证书..."
             
             if "${HOME}/.acme.sh/acme.sh" --issue -d "$domain" --dns dns_cf \
-                --keylength ec-256 --force 2>/dev/null; then
+                --keylength ec-256 --force; then
                 
                 "${HOME}/.acme.sh/acme.sh" --installcert -d "$domain" \
                     --cert-file "${GOST_CERT_DIR}/cert.pem" \
                     --key-file "${GOST_CERT_DIR}/key.pem" \
                     --fullchain-file "${GOST_CERT_DIR}/fullchain.pem" \
-                    --ecc --force 2>/dev/null
+                    --ecc --force
                 
                 print_success "证书申请成功!"
                 echo -e "  证书目录: ${GOST_CERT_DIR}"
@@ -2030,34 +2343,46 @@ update_gost() {
     fi
     
     if confirm "是否更新到 v${latest_ver}?"; then
-        # 备份配置
-        local backup_dir="/tmp/gost_backup_$(date +%Y%m%d%H%M%S)"
-        cp -r "$GOST_CONFIG_DIR" "$backup_dir"
-        print_info "配置已备份到: ${backup_dir}"
-        
-        # 停止服务
-        systemctl stop gost
-        
-        # 下载新版本
+        # 检查架构和下载依赖
         check_arch
-        local use_mirror="n"
-        if confirm "是否使用国内镜像加速?"; then
-            use_mirror="y"
+        if ! install_dependencies; then
+            print_error "依赖准备失败，取消更新"
+            return 1
         fi
         
-        if download_gost "$latest_ver" "$use_mirror"; then
-            # 安装
-            mv /tmp/gost "$GOST_INSTALL_PATH"
-            chmod +x "$GOST_INSTALL_PATH"
+        local use_mirror="n"
+        local custom_mirror=""
+        if confirm "是否使用国内镜像加速?"; then
+            use_mirror="y"
+            read -r -p "可选自定义镜像前缀 (直接回车使用内置镜像列表): " custom_mirror
+        fi
+        
+        # 先下载校验通过后再停止服务，减少服务中断时间
+        local staged_bin="/tmp/gost_update_$$"
+        if download_gost "$latest_ver" "$use_mirror" "$custom_mirror" "$staged_bin"; then
+            # 备份配置
+            if [[ -d "$GOST_CONFIG_DIR" ]]; then
+                local backup_dir="/tmp/gost_backup_$(date +%Y%m%d%H%M%S)"
+                cp -r "$GOST_CONFIG_DIR" "$backup_dir"
+                print_info "配置已备份到: ${backup_dir}"
+            fi
             
-            # 重启服务
-            systemctl start gost
-            
-            print_success "更新完成! 当前版本: v${latest_ver}"
+            # 停止服务并替换二进制
+            systemctl stop gost 2>/dev/null || true
+            if mv -f "$staged_bin" "$GOST_INSTALL_PATH" && chmod +x "$GOST_INSTALL_PATH"; then
+                mark_major_version "$GOST_MAJOR"
+                create_service
+                systemctl daemon-reload
+                systemctl start gost
+                print_success "更新完成! 当前版本: v${latest_ver}"
+            else
+                rm -f "$staged_bin"
+                print_error "替换二进制文件失败"
+                systemctl start gost 2>/dev/null || true
+            fi
         else
+            rm -f "$staged_bin"
             print_error "更新失败"
-            # 恢复服务
-            systemctl start gost
         fi
     fi
 }
@@ -2139,12 +2464,16 @@ show_version_selector() {
     echo -e "        同一时间只能运行一个版本；切换版本建议先卸载或备份配置。"
     echo ""
 
-    # 如果已安装，显示默认提示
+    # 如果已安装，将主版本号正确映射到菜单编号 ([1]=v2, [2]=v3)
     local installed_major
     installed_major=$(detect_installed_major)
     local default_choice="2"
+    if [[ "$installed_major" == "2" ]]; then
+        default_choice="1"
+    elif [[ "$installed_major" == "3" ]]; then
+        default_choice="2"
+    fi
     if [[ -n "$installed_major" ]]; then
-        default_choice="$installed_major"
         echo -e "  ${CYAN}检测到已安装 GOST v${installed_major}，默认选择 [${default_choice}]${NC}"
         echo ""
     fi
@@ -2174,7 +2503,11 @@ main() {
     # 检测系统 (静默)
     if [[ -f /etc/redhat-release ]]; then
         OS="centos"
-        PM="yum"
+        if command -v dnf >/dev/null 2>&1; then
+            PM="dnf"
+        else
+            PM="yum"
+        fi
     elif grep -qi "debian" /etc/os-release 2>/dev/null; then
         OS="debian"
         PM="apt-get"
