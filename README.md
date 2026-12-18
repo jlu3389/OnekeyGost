@@ -255,12 +255,12 @@ sudo /usr/local/bin/gost -C /etc/gost/config.json -D
 
 ## 常见问题
 
-### Q: 安装失败怎么办？
+### Q: 安装或下载失败怎么办？
 
 A: 检查以下几点：
 1. 是否使用 root 权限运行
-2. 网络是否正常（可尝试国内镜像）
-3. 系统是否在支持列表中
+2. 网络是否能连通 `github.com` 及跳转域名 `release-assets.githubusercontent.com`（国内服务器建议开启加速镜像，或在运行前通过环境变量指定自定义代理：`GOST_MIRROR="https://你的镜像域名/" sudo -E ./gost.sh`）
+3. 系统是否在支持列表中，且已安装 `curl`（或 `wget`）、`tar`、`gzip`
 
 ### Q: 服务启动失败？
 
@@ -311,6 +311,14 @@ sudo ./gost.sh
 MIT License
 
 ## 更新日志
+
+### v1.0.1 (2026-12-18)
+
+- 修复 CentOS 7 默认 `wget 1.14` 不支持 `--show-progress` 导致下载失败的问题，改用 `curl` 优先下载并保留兼容旧版 `wget` 的回退机制
+- 修复 `get_latest_version` 告警输出污染版本号导致下载 URL 损坏的问题，优先通过 `releases/latest` 重定向获取版本避免 GitHub API 限流
+- 替换已失效的 `ghproxy.com` 镜像，支持多镜像自动轮询、自定义镜像前缀（含 `GOST_MIRROR` 环境变量）与直连回退，并增加二进制 ELF 魔数校验
+- 修复 ARM64 架构下载 v2.11.5 等旧版本时的 `armv8` 文件名映射、自定义版本号前导 `v` 清洗及依赖校验问题
+- 修复端口转发遗漏 UDP、ACME 申请未应用用户邮箱、删除规则遇空行错位及配置 JSON 转义问题
 
 ### v1.0.0 (2024-01-21)
 
